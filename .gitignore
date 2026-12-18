@@ -1,0 +1,12 @@
+# Python bytecode & cache
+__pycache__/
+*.pyc
+
+# Virtual environments
+venv/
+.venv/
+
+# Project data / media folders
+/output/
+/videos/
+/traf/
