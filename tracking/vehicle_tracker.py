@@ -1,7 +1,7 @@
 class VehicleTracker:
 
     def __init__(self, vehicle_model, confidence=0.45):
-        # Use the existing YOLO model.
+        # Reuse the existing YOLO model.
         self.model = vehicle_model
         self.confidence = confidence
 
@@ -15,7 +15,7 @@ class VehicleTracker:
             classes=[0],
             tracker="bytetrack.yaml",
             verbose=False,
-            imgsz=420
+            imgsz=448
         )
 
         return results
