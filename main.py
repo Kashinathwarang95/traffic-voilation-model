@@ -937,6 +937,7 @@ def main():
         cv2.destroyAllWindows()
 
         print("\nTraffic Monitoring System stopped.")
+        print("hello")
 
 
 if __name__ == "__main__":
