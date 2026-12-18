@@ -31,5 +31,5 @@ OCR_MIN_CONFIDENCE = 0.70
 
 # Camera 1: Traffic violation video
 # Same video for both cameras during initial testing
-CAMERA_1_SOURCE = str(VIDEO_DIR / "test_video_1.mp4")
-CAMERA_2_SOURCE = str(VIDEO_DIR / "test_video_1.mp4")
+CAMERA_1_SOURCE = str(VIDEO_DIR / "NO20260504-121032-000349F.MP4")
+CAMERA_2_SOURCE = str(VIDEO_DIR / "NO20260504-121032-000349F.MP4")
