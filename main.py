@@ -1,4 +1,5 @@
 import cv2
+import time
 from pathlib import Path
 
 from config import (
@@ -15,6 +16,12 @@ from config import (
     PLATE_CONFIDENCE,
     IMGSZ,
     VIOLATION_REARM_SECONDS,
+    OCR_MIN_CONFIDENCE,
+    MAX_MATCH_TIME_DIFFERENCE,
+    MIN_MATCH_IOU,
+    MIN_MATCH_SCORE,
+    MIN_SUPPORT_FRAMES,
+    MATCH_AMBIGUITY_MARGIN,
     SHOW_WINDOWS
 )
 
@@ -65,9 +72,7 @@ def associate_person_to_bike(person_box, bike_box):
 
 def find_bike_for_violation(violation, bikes):
 
-    violation_center = box_center(
-        violation["bbox"]
-    )
+    center = box_center(violation["bbox"])
 
     for bike in bikes:
 
@@ -80,11 +85,7 @@ def find_bike_for_violation(violation, bikes):
             y2 + 30
         )
 
-        if point_inside(
-            violation_center,
-            expanded
-        ):
-
+        if point_inside(center, expanded):
             return bike
 
     return None
@@ -92,9 +93,7 @@ def find_bike_for_violation(violation, bikes):
 
 def find_bike_for_plate(plate, bikes):
 
-    plate_center = box_center(
-        plate["bbox"]
-    )
+    center = box_center(plate["bbox"])
 
     for bike in bikes:
 
@@ -107,11 +106,7 @@ def find_bike_for_plate(plate, bikes):
             y2 + 20
         )
 
-        if point_inside(
-            plate_center,
-            expanded
-        ):
-
+        if point_inside(center, expanded):
             return bike
 
     return None
@@ -119,115 +114,105 @@ def find_bike_for_plate(plate, bikes):
 
 def run():
 
-    if not Path(MODEL_PATH).exists():
+    cam1 = None
+    cam2 = None
 
+    if not Path(MODEL_PATH).exists():
         raise FileNotFoundError(
-            f"YOLO model not found: {MODEL_PATH}"
+            f"Model not found: {MODEL_PATH}"
         )
 
     ensure_output_dirs(OUTPUT_DIR)
 
-    print("\nLoading Camera 1 model...")
-
-    violation_detector = ViolationDetector(
-        MODEL_PATH,
-        VIOLATION_CONFIDENCE,
-        IMGSZ
-    )
-
-    print("\nLoading Camera 2 model...")
-
-    vehicle_detector = VehicleDetector(
-        MODEL_PATH,
-        VEHICLE_CONFIDENCE,
-        IMGSZ
-    )
-
-    plate_detector = PlateDetector(
-        vehicle_detector,
-        PLATE_CONFIDENCE
-    )
-
-    print("\nInitializing OCR...")
-
-    ocr = OCRReader(gpu=False)
-
-    observations = ObservationManager(
-        max_age=10.0
-    )
-
-    matcher = EventMatcher(
-        max_time_difference=0.50,
-        min_ocr_confidence=0.70,
-        min_iou=0.15
-    )
-
-    cam1 = Camera1(
-        CAMERA_1_SOURCE,
-        CAMERA_WIDTH,
-        CAMERA_HEIGHT,
-        CAMERA_FPS,
-        FRAME_QUEUE_SIZE
-    )
-
-    cam2 = Camera2(
-        CAMERA_2_SOURCE,
-        CAMERA_WIDTH,
-        CAMERA_HEIGHT,
-        CAMERA_FPS,
-        FRAME_QUEUE_SIZE
-    )
-
-    # Stores continuously detected violations.
-    active_violations = {}
-
-    # Events waiting for Camera 2 plate observations.
-    pending_events = []
-
-    last_timestamp = 0.0
-
-    event_count = 0
-
     try:
+
+        print("\nLoading violation model...")
+
+        violation_detector = ViolationDetector(
+            MODEL_PATH,
+            VIOLATION_CONFIDENCE,
+            IMGSZ
+        )
+
+        print("\nLoading vehicle model...")
+
+        vehicle_detector = VehicleDetector(
+            MODEL_PATH,
+            VEHICLE_CONFIDENCE,
+            IMGSZ
+        )
+
+        plate_detector = PlateDetector(
+            vehicle_detector,
+            PLATE_CONFIDENCE
+        )
+
+        print("\nInitializing OCR...")
+
+        ocr = OCRReader(gpu=False)
+
+        observations = ObservationManager(
+            max_age=10.0
+        )
+
+        matcher = EventMatcher(
+            max_time_difference=MAX_MATCH_TIME_DIFFERENCE,
+            min_ocr_confidence=OCR_MIN_CONFIDENCE,
+            min_iou=MIN_MATCH_IOU,
+            min_score=MIN_MATCH_SCORE,
+            min_support_frames=MIN_SUPPORT_FRAMES,
+            ambiguity_margin=MATCH_AMBIGUITY_MARGIN
+        )
+
+        pending_events = []
+        active_violations = {}
+
+        event_count = 0
+
+        cam1 = Camera1(
+            CAMERA_1_SOURCE,
+            CAMERA_WIDTH,
+            CAMERA_HEIGHT,
+            CAMERA_FPS,
+            FRAME_QUEUE_SIZE
+        )
+
+        cam2 = Camera2(
+            CAMERA_2_SOURCE,
+            CAMERA_WIDTH,
+            CAMERA_HEIGHT,
+            CAMERA_FPS,
+            FRAME_QUEUE_SIZE
+        )
 
         cam1.start()
         cam2.start()
 
-        print("\nBoth cameras started successfully.")
+        print("\nBoth cameras started.")
         print("Traffic monitoring started.")
-        print("Press Q to stop.\n")
+        print("Press Q to exit.")
 
         while cam1.is_active() or cam2.is_active():
 
             item1 = cam1.read()
             item2 = cam2.read()
 
-            # ==========================================
+            # =========================================
             # CAMERA 1 - VIOLATION DETECTION
-            # ==========================================
+            # =========================================
 
             if item1 is not None:
 
                 frame1 = item1["frame"]
+                timestamp1 = float(item1["timestamp"])
 
-                timestamp1 = item1["timestamp"]
-
-                last_timestamp = max(
-                    last_timestamp,
-                    timestamp1
-                )
-
-                results1 = (
-                    violation_detector.detect_and_track(
-                        frame1
-                    )
+                results1 = violation_detector.detect_and_track(
+                    frame1
                 )
 
                 result1 = results1[0]
 
-                detections1 = get_result_boxes(
-                    result1
-                )
+                detections1 = get_result_boxes(result1)
 
                 bikes1 = [
                     d for d in detections1
@@ -244,9 +229,7 @@ def run():
                     if d["class_id"] in (3, 6)
                 ]
 
-                # ----------------------------------
-                # NO HELMET AND MOBILE PHONE
-                # ----------------------------------
+                # NO HELMET / MOBILE PHONE
 
                 for violation in violations1:
 
@@ -260,67 +243,37 @@ def run():
 
                     track_id = bike["tracking_id"]
 
+                    if track_id is None:
+                        continue
+
                     if violation["class_id"] == 2:
-
                         violation_type = "NO_HELMET"
-
                     else:
-
                         violation_type = "MOBILE_PHONE_USE"
 
-                    if track_id is not None:
+                    key = (track_id, violation_type)
 
-                        key = (
-                            track_id,
-                            violation_type
-                        )
-
-                    else:
-
-                        center = box_center(
-                            bike["bbox"]
-                        )
-
-                        key = (
-                            round(center[0] / 50),
-                            round(center[1] / 50),
-                            violation_type
-                        )
-
-                    last_seen = active_violations.get(
-                        key
-                    )
+                    last_seen = active_violations.get(key)
 
                     if (
                         last_seen is not None
                         and timestamp1 - last_seen
                         < VIOLATION_REARM_SECONDS
                     ):
-
                         active_violations[key] = timestamp1
-
                         continue
 
                     active_violations[key] = timestamp1
 
                     event = create_violation_event(
-
                         camera_id="CAMERA_1_VIOLATION",
-
                         tracking_id=track_id,
-
                         violation_type=violation_type,
-
                         confidence=violation["confidence"],
-
                         frame_id=item1["frame_id"],
-
                         timestamp=timestamp1,
-
                         bbox=violation["bbox"],
-
                         bike_bbox=bike["bbox"]
-
                     )
 
                     save_violation_evidence(
@@ -329,11 +282,7 @@ def run():
                         OUTPUT_DIR
                     )
 
-                    # Save the initial pending event.
-                    save_event_record(
-                        event,
-                        OUTPUT_DIR
-                    )
+                    save_event_record(event, OUTPUT_DIR)
 
                     pending_events.append(event)
 
@@ -341,13 +290,10 @@ def run():
 
                     print(
                         f"[VIOLATION] {violation_type} | "
-                        f"Bike ID: {track_id} | "
-                        f"Event: {event['event_id']}"
+                        f"Bike ID: {track_id}"
                     )
 
-                # ----------------------------------
                 # TRIPLE RIDING
-                # ----------------------------------
 
                 for bike in bikes1:
 
@@ -360,112 +306,76 @@ def run():
                         )
                     ]
 
-                    if len(people) > 2:
+                    if len(people) <= 2:
+                        continue
 
-                        track_id = bike["tracking_id"]
+                    track_id = bike["tracking_id"]
 
-                        key = (
-                            track_id,
-                            "TRIPLE_RIDING"
-                        )
+                    if track_id is None:
+                        continue
 
-                        last_seen = active_violations.get(
-                            key
-                        )
+                    key = (track_id, "TRIPLE_RIDING")
 
-                        if (
-                            last_seen is not None
-                            and timestamp1 - last_seen
-                            < VIOLATION_REARM_SECONDS
-                        ):
+                    last_seen = active_violations.get(key)
 
-                            active_violations[key] = timestamp1
-
-                            continue
-
+                    if (
+                        last_seen is not None
+                        and timestamp1 - last_seen
+                        < VIOLATION_REARM_SECONDS
+                    ):
                         active_violations[key] = timestamp1
+                        continue
 
-                        event = create_violation_event(
+                    active_violations[key] = timestamp1
 
-                            camera_id="CAMERA_1_VIOLATION",
+                    event = create_violation_event(
+                        camera_id="CAMERA_1_VIOLATION",
+                        tracking_id=track_id,
+                        violation_type="TRIPLE_RIDING",
+                        confidence=min(
+                            p["confidence"] for p in people
+                        ),
+                        frame_id=item1["frame_id"],
+                        timestamp=timestamp1,
+                        bbox=bike["bbox"],
+                        bike_bbox=bike["bbox"]
+                    )
 
-                            tracking_id=track_id,
+                    save_violation_evidence(
+                        event,
+                        frame1,
+                        OUTPUT_DIR
+                    )
 
-                            violation_type="TRIPLE_RIDING",
+                    save_event_record(event, OUTPUT_DIR)
 
-                            confidence=min(
-                                p["confidence"]
-                                for p in people
-                            ),
+                    pending_events.append(event)
 
-                            frame_id=item1["frame_id"],
+                    event_count += 1
 
-                            timestamp=timestamp1,
-
-                            bbox=bike["bbox"],
-
-                            bike_bbox=bike["bbox"]
-
-                        )
-
-                        save_violation_evidence(
-                            event,
-                            frame1,
-                            OUTPUT_DIR
-                        )
-
-                        save_event_record(
-                            event,
-                            OUTPUT_DIR
-                        )
-
-                        pending_events.append(event)
-
-                        event_count += 1
-
-                        print(
-                            f"[VIOLATION] TRIPLE_RIDING | "
-                            f"Bike ID: {track_id}"
-                        )
-
-                # Remove inactive violation keys.
                 active_violations = {
                     key: timestamp
-                    for key, timestamp
-                    in active_violations.items()
-                    if (
-                        timestamp1 - timestamp
-                        <= VIOLATION_REARM_SECONDS
-                    )
+                    for key, timestamp in active_violations.items()
+                    if timestamp1 - timestamp <= VIOLATION_REARM_SECONDS
                 }
 
                 if SHOW_WINDOWS:
-
                     cv2.imshow(
                         "Camera 1 - Violations",
                         result1.plot()
                     )
 
-            # ==========================================
-            # CAMERA 2 - NUMBER PLATE DETECTION
-            # ==========================================
+            # =========================================
+            # CAMERA 2 - BIKE TRACKING AND PLATE OCR
+            # =========================================
 
             if item2 is not None:
 
                 frame2 = item2["frame"]
+                timestamp2 = float(item2["timestamp"])
 
-                timestamp2 = item2["timestamp"]
-
-                last_timestamp = max(
-                    last_timestamp,
-                    timestamp2
-                )
-
-                # Track bikes.
-                bike_results = (
-                    vehicle_detector.track_bikes(
-                        frame2
-                    )
+                bike_results = vehicle_detector.track_bikes(
+                    frame2
                 )
 
                 bike_result = bike_results[0]
@@ -479,16 +389,11 @@ def run():
                     if d["class_id"] == 0
                 ]
 
-                # Detect number plates.
-                plate_results = plate_detector.detect(
-                    frame2
-                )
+                plate_results = plate_detector.detect(frame2)
 
                 plate_result = plate_results[0]
 
-                plates = get_result_boxes(
-                    plate_result
-                )
+                plates = get_result_boxes(plate_result)
 
                 for plate in plates:
 
@@ -501,19 +406,14 @@ def run():
 
                     x1 = max(0, x1)
                     y1 = max(0, y1)
-
                     x2 = min(width, x2)
                     y2 = min(height, y2)
 
-                    crop = frame2[
-                        y1:y2,
-                        x1:x2
-                    ].copy()
+                    crop = frame2[y1:y2, x1:x2].copy()
 
                     if crop.size == 0:
                         continue
 
-                    # Save plate crop immediately.
                     crop_path = save_plate_evidence(
                         crop,
                         item2["frame_id"],
@@ -524,7 +424,6 @@ def run():
                     if crop_path is None:
                         continue
 
-                    # Find the bike associated with this plate.
                     bike = find_bike_for_plate(
                         plate,
                         bikes2
@@ -534,150 +433,112 @@ def run():
                     bike_bbox = None
 
                     if bike is not None:
-
                         bike_track_id = bike["tracking_id"]
-
                         bike_bbox = bike["bbox"]
 
-                    # OCR.
-                    reading = ocr.read_plate(
-                        crop
-                    )
+                    reading = ocr.read_plate(crop)
 
                     if reading is None:
-
-                        print(
-                            f"[PLATE] OCR unreadable | "
-                            f"Saved: {crop_path}"
-                        )
-
+                        print("[PLATE] OCR unreadable")
                         continue
 
                     observations.add_observation(
-
                         plate_number=reading["plate_number"],
-
                         confidence=reading["confidence"],
-
                         tracking_id=bike_track_id,
-
                         timestamp=timestamp2,
-
                         frame_id=item2["frame_id"],
-
                         detection_confidence=plate["confidence"],
-
                         plate_bbox=plate["bbox"],
-
                         bike_bbox=bike_bbox,
-
                         plate_image_path=crop_path,
-
                         status=reading["status"]
-
                     )
 
                     print(
                         f"[PLATE] {reading['plate_number']} | "
-                        f"Status: {reading['status']} | "
                         f"Bike ID: {bike_track_id} | "
                         f"OCR: {reading['confidence']:.2f}"
                     )
 
                 if SHOW_WINDOWS:
-
                     cv2.imshow(
                         "Camera 2 - Number Plates",
                         plate_result.plot()
                     )
 
-            # ==========================================
-            # MATCH CAMERA 1 EVENTS WITH CAMERA 2 PLATES
-            # ==========================================
+            # =========================================
+            # MATCHING
+            # =========================================
 
-            current_observations = (
-                observations.get_observations(
-                    last_timestamp
-                )
-            )
+            if item1 is not None or item2 is not None:
 
-            remaining_events = []
-
-            for event in pending_events:
-
-                old_status = event["matching_status"]
-
-                matched_event = matcher.match(
-                    event,
-                    current_observations
+                current_timestamp = max(
+                    float(item["timestamp"])
+                    for item in (item1, item2)
+                    if item is not None
                 )
 
-                if matched_event["matching_status"] == "MATCHED":
+                current_observations = (
+                    observations.get_observations(
+                        current_timestamp
+                    )
+                )
 
-                    save_event_record(
-                        matched_event,
-                        OUTPUT_DIR
+                remaining_events = []
+
+                for event in pending_events:
+
+                    matched_event = matcher.match(
+                        event,
+                        current_observations
                     )
 
-                    print(
-                        "\n[MATCHED]"
-                        f"\nViolation: {matched_event['violation_type']}"
-                        f"\nPlate: {matched_event['plate_number']}"
-                        f"\nCamera 1 Bike ID: {matched_event['tracking_id']}"
-                        f"\nCamera 2 Bike ID: {matched_event['camera2_tracking_id']}"
-                        f"\nIoU: {matched_event['matching_iou']}"
-                        f"\nScore: {matched_event['matching_score']}\n"
-                    )
+                    if matched_event["matching_status"] == "MATCHED":
 
-                elif matched_event["matching_status"] == "AMBIGUOUS":
+                        save_event_record(
+                            matched_event,
+                            OUTPUT_DIR
+                        )
 
-                    # Keep it pending for a later, clearer observation.
-                    remaining_events.append(event)
+                        print(
+                            f"[MATCHED] "
+                            f"{matched_event['plate_number']}"
+                        )
 
-                else:
+                    else:
+                        remaining_events.append(event)
 
-                    # Keep waiting for Camera 2.
-                    remaining_events.append(event)
+                pending_events = remaining_events
 
-            pending_events = remaining_events
+            # EXIT
 
             if SHOW_WINDOWS:
-
-                key = cv2.waitKey(1) & 0xFF
-
-                if key == ord("q"):
+                if cv2.waitKey(1) & 0xFF == ord("q"):
                     break
 
-        # ==========================================
-        # FINALIZE EVENTS THAT WERE NEVER MATCHED
-        # ==========================================
+            if item1 is None and item2 is None:
+                time.sleep(0.005)
+
+        # FINALIZE UNMATCHED EVENTS
 
         for event in pending_events:
 
             event["matching_status"] = "NO_MATCH"
 
-            save_event_record(
-                event,
-                OUTPUT_DIR
-            )
-
-            print(
-                f"[NO MATCH] "
-                f"{event['violation_type']} | "
-                f"Event: {event['event_id']}"
-            )
+            save_event_record(event, OUTPUT_DIR)
 
         print("\nMonitoring completed.")
-
-        print(
-            f"Total violation events: {event_count}"
-        )
+        print(f"Total violation events: {event_count}")
+        print("ok")
 
     finally:
 
-        cam1.stop()
+        if cam1 is not None:
+            cam1.stop()
 
-        cam2.stop()
+        if cam2 is not None:
+            cam2.stop()
 
         cv2.destroyAllWindows()
 

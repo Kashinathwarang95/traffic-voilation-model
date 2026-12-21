@@ -6,6 +6,10 @@ class ObservationManager:
 
         self.observations = []
 
+    # --------------------------------------------------
+    # ADD PLATE OBSERVATION
+    # --------------------------------------------------
+
     def add_observation(
         self,
         plate_number,
@@ -15,14 +19,17 @@ class ObservationManager:
         frame_id,
         detection_confidence,
         plate_bbox,
-        bike_bbox,
-        plate_image_path,
-        status
+        bike_bbox=None,
+        plate_image_path=None,
+        status="PARTIAL",
+        association_id=None
     ):
 
         observation = {
 
-            "plate_number": plate_number,
+            "plate_number": str(
+                plate_number
+            ).strip().upper(),
 
             "confidence": float(confidence),
 
@@ -40,11 +47,11 @@ class ObservationManager:
 
             "bike_bbox": bike_bbox,
 
-            "plate_image_path": str(
-                plate_image_path
-            ),
+            "plate_image_path": plate_image_path,
 
             "status": status,
+
+            "association_id": association_id,
 
             "used": False
 
@@ -54,21 +61,51 @@ class ObservationManager:
 
         return observation
 
+    # --------------------------------------------------
+    # GET OBSERVATIONS
+    # --------------------------------------------------
+
     def get_observations(self, current_timestamp):
+
+        current_timestamp = float(current_timestamp)
+
+        self.remove_old_observations(
+            current_timestamp
+        )
+
+        return self.observations
+
+    # --------------------------------------------------
+    # REMOVE OLD OBSERVATIONS
+    # --------------------------------------------------
+
+    def remove_old_observations(self, current_timestamp):
 
         self.observations = [
 
-            obs for obs in self.observations
+            observation
+
+            for observation in self.observations
 
             if (
-                current_timestamp -
-                obs["timestamp"]
+                current_timestamp
+                - observation["timestamp"]
             ) <= self.max_age
 
         ]
 
-        return list(self.observations)
+    # --------------------------------------------------
+    # CLEAR OBSERVATIONS
+    # --------------------------------------------------
 
     def clear(self):
 
         self.observations.clear()
+
+    # --------------------------------------------------
+    # GET COUNT
+    # --------------------------------------------------
+
+    def count(self):
+
+        return len(self.observations)
