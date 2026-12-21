@@ -1,13 +1,14 @@
 import csv
-import time
-import uuid
 import threading
+import uuid
 
 from pathlib import Path
-from datetime import datetime
+import cv2
 
 
-# CSV columns used for every violation record.
+_csv_lock = threading.Lock()
+
+
 CSV_FIELDS = [
     "event_id",
     "camera_id",
@@ -20,29 +21,29 @@ CSV_FIELDS = [
     "plate_confidence",
     "matching_status",
     "violation_image",
-    "plate_image"
+    "plate_image",
+    "camera2_tracking_id",
+    "matching_score",
+    "matching_iou",
+    "matching_time_difference"
 ]
 
-# Prevent simultaneous writes from interfering with each other.
-_csv_lock = threading.Lock()
 
+def ensure_output_dirs(output_dir):
 
-def get_output_paths(output_dir=None):
+    root = Path(output_dir)
 
-    if output_dir is None:
-        output_dir = Path(__file__).resolve().parent.parent / "output"
-    else:
-        output_dir = Path(output_dir)
+    paths = {
+        "root": root,
+        "violations": root / "violations",
+        "number_plates": root / "number_plates",
+        "database": root / "database"
+    }
 
-    violation_dir = output_dir / "violations"
-    plate_dir = output_dir / "number_plates"
-    database_dir = output_dir / "database"
+    for path in paths.values():
+        path.mkdir(parents=True, exist_ok=True)
 
-    violation_dir.mkdir(parents=True, exist_ok=True)
-    plate_dir.mkdir(parents=True, exist_ok=True)
-    database_dir.mkdir(parents=True, exist_ok=True)
-
-    return violation_dir, plate_dir, database_dir
+    return paths
 
 
 def create_violation_event(
@@ -51,18 +52,13 @@ def create_violation_event(
     violation_type,
     confidence,
     frame_id,
-    timestamp=None,
-    bbox=None
+    timestamp,
+    bbox,
+    bike_bbox=None
 ):
-    """
-    Create a unique traffic violation event.
-    """
 
-    if timestamp is None:
-        timestamp = time.time()
-
-    event = {
-        "event_id": str(uuid.uuid4()),
+    return {
+        "event_id": str(uuid.uuid4())[:12],
         "camera_id": camera_id,
         "tracking_id": tracking_id,
         "violation_type": violation_type,
@@ -70,112 +66,123 @@ def create_violation_event(
         "frame_id": frame_id,
         "timestamp": float(timestamp),
         "bbox": bbox,
-        "plate_number": None,
-        "plate_confidence": None,
+        "bike_bbox": bike_bbox,
+        "plate_number": "",
+        "plate_confidence": "",
         "matching_status": "PENDING",
-        "violation_image": None,
-        "plate_image": None
+        "violation_image": "",
+        "plate_image": "",
+        "camera2_tracking_id": "",
+        "matching_score": "",
+        "matching_iou": "",
+        "matching_time_difference": ""
     }
 
-    return event
 
+def save_image(image, path):
 
-def save_violation_evidence(event, frame, output_dir=None):
-    """
-    Save the image associated with a violation event.
-    """
-
-    import cv2
-
-    violation_dir, _, _ = get_output_paths(output_dir)
-
-    filename = (
-        f"{event['violation_type']}_"
-        f"{event['event_id']}.jpg"
-    )
-
-    image_path = violation_dir / filename
-
-    if not cv2.imwrite(str(image_path), frame):
-        raise IOError(f"Unable to save violation image: {image_path}")
-
-    event["violation_image"] = str(image_path)
-
-    return str(image_path)
-
-
-def save_plate_evidence(event, plate_image, output_dir=None):
-    """
-    Save the cropped number plate image.
-    """
-
-    import cv2
-
-    if plate_image is None or plate_image.size == 0:
+    if image is None or image.size == 0:
         return None
 
-    _, plate_dir, _ = get_output_paths(output_dir)
+    path = str(path)
 
-    filename = f"plate_{event['event_id']}.jpg"
+    if cv2.imwrite(path, image):
+        return path
 
-    image_path = plate_dir / filename
-
-    if not cv2.imwrite(str(image_path), plate_image):
-        raise IOError(f"Unable to save plate image: {image_path}")
-
-    event["plate_image"] = str(image_path)
-
-    return str(image_path)
+    return None
 
 
-def save_event_record(event, output_dir=None):
-    """
-    Insert or update a violation event in the CSV database.
-    """
+def save_violation_evidence(event, frame, output_dir):
 
-    _, _, database_dir = get_output_paths(output_dir)
+    paths = ensure_output_dirs(output_dir)
 
-    csv_path = database_dir / "violation_records.csv"
+    path = (
+        paths["violations"] /
+        f'{event["violation_type"]}_{event["event_id"]}.jpg'
+    )
+
+    event["violation_image"] = save_image(
+        frame,
+        path
+    ) or ""
+
+    return event["violation_image"]
+
+
+def save_plate_evidence(
+    plate_image,
+    frame_id,
+    timestamp,
+    output_dir
+):
+
+    paths = ensure_output_dirs(output_dir)
+
+    name = (
+        f"plate_f{frame_id}_"
+        f"{int(timestamp * 1000)}_"
+        f"{uuid.uuid4().hex[:6]}.jpg"
+    )
+
+    path = paths["number_plates"] / name
+
+    return save_image(plate_image, path)
+
+
+def save_event_record(event, output_dir):
+
+    paths = ensure_output_dirs(output_dir)
+
+    csv_path = paths["database"] / "violations.csv"
 
     with _csv_lock:
 
         rows = []
 
-        # Read existing records.
         if csv_path.exists():
 
-            with open(csv_path, "r", newline="", encoding="utf-8") as file:
+            with csv_path.open(
+                "r",
+                newline="",
+                encoding="utf-8"
+            ) as file:
+
                 reader = csv.DictReader(file)
+
                 rows = list(reader)
 
-        # Convert event values into CSV-compatible values.
-        record = {
-            field: event.get(field)
-            for field in CSV_FIELDS
-        }
+        event_id = event["event_id"]
 
-        record = {
-            key: "" if value is None else str(value)
-            for key, value in record.items()
-        }
+        updated = False
 
-        # Update an existing event instead of creating duplicates.
-        existing_index = next(
-            (
-                index
-                for index, row in enumerate(rows)
-                if row["event_id"] == event["event_id"]
-            ),
-            None
-        )
+        for index, row in enumerate(rows):
 
-        if existing_index is None:
-            rows.append(record)
-        else:
-            rows[existing_index] = record
+            if row.get("event_id") == event_id:
 
-        # Write updated records.
-        with open(csv_path, "w", newline="", encoding="utf-8") as file:
+                for field in CSV_FIELDS:
+
+                    value = event.get(field, "")
+
+                    if value is not None:
+                        row[field] = value
+
+                updated = True
+                break
+
+        if not updated:
+
+            new_row = {}
+
+            for field in CSV_FIELDS:
+                new_row[field] = event.get(field, "")
+
+            rows.append(new_row)
+
+        with csv_path.open(
+            "w",
+            newline="",
+            encoding="utf-8"
+        ) as file:
 
             writer = csv.DictWriter(
                 file,
@@ -183,6 +190,5 @@ def save_event_record(event, output_dir=None):
             )
 
             writer.writeheader()
-            writer.writerows(rows)
 
-    return str(csv_path)
+            writer.writerows(rows)
